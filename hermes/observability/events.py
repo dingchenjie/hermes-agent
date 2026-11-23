@@ -18,6 +18,7 @@ from enum import Enum
 from typing import Any
 
 from ..ids import new_event_id
+from ..security.redact import redact_obj
 from ..storage.db import Database
 
 
@@ -115,6 +116,9 @@ class EventStore:
 
     def append(self, event: Event) -> int:
         with self._lock:
+            # 事件是唯一事实源，凭据一旦落进来就会被 trace/replay/eval 反复读取，
+            # 因此在入口处就脱敏，并同步改写事件对象，让实时订阅者看到同样的内容。
+            event.payload = redact_obj(event.payload)
             seq = int(self.db.scalar(
                 "SELECT COALESCE(MAX(seq), 0) + 1 FROM events WHERE run_id = ?", (event.run_id,)
             ) or 1)
@@ -140,6 +144,21 @@ class EventStore:
             (run_id, after_seq, limit),
         )
         return [Event.from_row(r) for r in rows]
+
+    def prune(self, *, before_ts: float) -> int:
+        """清理已结束 run 的过期中间事件，保留终态事件（引用与工具轨迹仍在 payload 里）。
+
+        只动 ``before_ts`` 之前就已结束的 run，运行中的 run 不受影响；``runs`` 行本身
+        是摘要，不在这里删除。
+        """
+        terminal = ("run.created", "run.completed", "run.failed", "run.cancelled")
+        cursor = self.db.execute(
+            "DELETE FROM events WHERE type NOT IN (?, ?, ?, ?) AND run_id IN ("
+            " SELECT id FROM runs WHERE state IN ('succeeded','failed','cancelled','interrupted')"
+            " AND updated_at < ?)",
+            (*terminal, before_ts),
+        )
+        return cursor.rowcount or 0
 
 
 class EventBus:

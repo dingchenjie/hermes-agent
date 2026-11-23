@@ -70,6 +70,8 @@ class KnowledgeService:
             chars=sum(report.chars for report in reports),
             duration_ms=round(sum(report.duration_ms for report in reports), 2),
             doc_ids=[report.doc_id for report in reports],
+            embedded_chunks=sum(report.embedded_chunks for report in reports),
+            reused_chunks=sum(report.reused_chunks for report in reports),
         )
 
     def ingest_dir(self, directory: str | Path, *, version: str = "1") -> list[IngestReport]:
@@ -86,13 +88,30 @@ class KnowledgeService:
 
     # ---------- 检索 ----------
     def search(self, query: str, *, top_k: int | None = None,
-               acl_groups: set[str] | None = None) -> list[Hit]:
+               acl_groups: set[str] | None = None,
+               min_coverage: float | None = None,
+               min_vector: float | None = None) -> list[Hit]:
         top_k = top_k or self.default_top_k
-        hits = self.index.search(query, top_k=max(top_k, self.default_top_k), acl_groups=acl_groups)
+        gate: dict[str, float] = {}
+        if min_coverage is not None:
+            gate["min_coverage"] = min_coverage
+        if min_vector is not None:
+            gate["min_vector"] = min_vector
+        # 交叉重排需要比最终 top-k 更宽的候选池，否则只是给 4 条结果换个顺序；
+        # RRF 的放大倍数为 1，保持原有召回行为不变。
+        candidate_k = max(top_k, self.default_top_k) * max(1, self.reranker.candidate_factor)
+        hits = self.index.search(query, top_k=candidate_k,
+                                 acl_groups=acl_groups, **gate)
         return self.reranker.rerank(query, hits, top_k)
 
     def documents(self) -> list[dict]:
         return self.index.documents()
+
+    def versions(self, doc_id: str) -> list[dict]:
+        return self.index.versions(doc_id)
+
+    def activate_version(self, doc_id: str, version: str) -> bool:
+        return self.index.activate(doc_id, version)
 
     # ---------- 渲染 ----------
     @staticmethod

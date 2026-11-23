@@ -18,6 +18,25 @@ def test_ingest_and_version_replacement(settings):
     assert state.knowledge.stats()["documents"] == 1
 
 
+def test_cross_encoder_rerank_expands_candidate_pool(settings):
+    """交叉重排只能从召回候选里挑，候选池必须大于最终 top-k，否则只是换顺序。"""
+    from hermes.knowledge.rerank import CrossEncoderReranker, RRFReranker
+
+    state = build_state(settings, MockLLM())
+    calls: list[int] = []
+
+    def recording_search(query, *, top_k, **kwargs):
+        calls.append(top_k)
+        return []
+
+    state.knowledge.index.search = recording_search
+    state.knowledge.reranker = RRFReranker()
+    state.knowledge.search("LoRA", top_k=4)
+    state.knowledge.reranker = CrossEncoderReranker()
+    state.knowledge.search("LoRA", top_k=4)
+    assert calls == [4, 12]
+
+
 def test_acl_filtering(settings):
     state = build_state(settings, MockLLM())
     state.knowledge.ingest_text("policy", "差旅住宿上限为每晚 600 元。", version="1", acl=["finance"])
@@ -46,15 +65,16 @@ def test_chunking_keeps_sentence_boundaries():
     assert all(len(c) <= 260 for c in chunks)
 
 
-def test_zhipu_embedder_uses_api_model_not_local_repo_name():
+def test_openai_embedder_uses_api_model_not_local_repo_name():
     """本地 bge 仓库名不能被当成云端 embedding 的 model（真实 400 的根因）。"""
     from hermes.knowledge.embedding import build_embedder
 
     embedder = build_embedder(
-        "zhipu", api_key="fake-key",
+        "openai", api_key="fake-key",
         model="BAAI/bge-small-zh-v1.5", api_model="embedding-3",
+        base_url="https://example.com/v1",
     )
-    assert embedder.name == "zhipu"
+    assert embedder.name == "openai"
     assert embedder.model == "embedding-3"
 
 
@@ -71,3 +91,37 @@ def test_search_rejects_dim_mismatch(settings):
     with pytest.raises(HermesError) as exc:
         state.knowledge.search("LoRA 的秩 r")
     assert exc.value.code == "embedding_mismatch"
+
+
+class CountingEmbedder:
+    """包一层真实 embedder，记录每批实际送去向量化的文本。"""
+
+    def __init__(self, inner):
+        self.inner = inner
+        self.name = inner.name
+        self.dim = inner.dim
+        self.batches: list[list[str]] = []
+
+    def embed(self, texts):
+        self.batches.append(list(texts))
+        return self.inner.embed(texts)
+
+
+def test_incremental_ingest_reuses_unchanged_chunks(settings):
+    """同一文档升版本时，文本没变的 chunk 不应重复调 embedding。"""
+    state = build_state(settings, MockLLM())
+    first = state.knowledge.index.ingest_chunks(
+        doc_id="doc", chunks=["A 段", "B 段"], version="1")
+    assert (first.embedded_chunks, first.reused_chunks) == (2, 0)
+
+    counter = CountingEmbedder(state.knowledge.index.embedder)
+    state.knowledge.index.embedder = counter
+    second = state.knowledge.index.ingest_chunks(
+        doc_id="doc", chunks=["A 段", "B 段", "C 段"], version="2")
+
+    assert second.chunks == 3
+    assert (second.embedded_chunks, second.reused_chunks) == (1, 2)
+    assert counter.batches == [["C 段"]]
+    # 复用后新版本仍可被检索到
+    hits = state.knowledge.search("A 段", top_k=3)
+    assert hits and hits[0].version == "2"

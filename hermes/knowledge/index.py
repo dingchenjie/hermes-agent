@@ -65,6 +65,9 @@ class IngestReport:
     chars: int
     duration_ms: float
     doc_ids: list[str] = field(default_factory=list)
+    # 增量索引口径：只对文本发生变化的 chunk 调 embedding，未变动的复用旧向量
+    embedded_chunks: int = 0
+    reused_chunks: int = 0
 
 
 def chunk_text(text: str, size: int = 400, overlap: int = 60) -> list[str]:
@@ -124,10 +127,17 @@ class KnowledgeIndex:
         activate: bool = True,
         raw_chars: int | None = None,
     ) -> IngestReport:
-        """写入已分块（并已去冗余）的文本，供 loader/splitter 链路复用，避免二次切分。"""
+        """写入已分块（并已去冗余）的文本，供 loader/splitter 链路复用，避免二次切分。
+
+        同一文档的新版本里，文本完全相同的 chunk 直接复用历史向量，只对新增/变更的
+        chunk 调用 embedding；换过 embedding 后端（model/dim 不同）时不复用。
+        """
         started = time.perf_counter()
         self._assert_embedding_compatible()
-        embeddings = self.embedder.embed(chunks) if chunks else []
+        reusable = self._reusable_embeddings(doc_id, chunks)
+        pending = list(dict.fromkeys(chunk for chunk in chunks if chunk not in reusable))
+        fresh = dict(zip(pending, self.embedder.embed(pending), strict=False)) if pending else {}
+        embeddings = [reusable[chunk] if chunk in reusable else fresh[chunk] for chunk in chunks]
         now = time.time()
 
         with self.db.transaction() as conn:
@@ -158,7 +168,36 @@ class KnowledgeIndex:
             replaced_versions=replaced,
             chars=raw_chars if raw_chars is not None else sum(len(c) for c in chunks),
             duration_ms=round((time.perf_counter() - started) * 1000, 2),
+            embedded_chunks=len(pending),
+            reused_chunks=sum(1 for chunk in chunks if chunk in reusable),
         )
+
+    def _reusable_embeddings(self, doc_id: str, chunks: list[str]) -> dict[str, list[float]]:
+        """从同一文档的历史版本里找文本完全一致的 chunk 向量。"""
+        wanted = set(chunks)
+        if not wanted:
+            return {}
+        model = getattr(self.embedder, "name", "unknown")
+        dim = getattr(self.embedder, "dim", None)
+        rows = self.db.query(
+            "SELECT c.text, c.embedding FROM chunks c "
+            "JOIN documents d ON d.doc_id = c.doc_id AND d.version = c.version "
+            "WHERE c.doc_id = ? AND d.embedding_model IS ? AND d.embedding_dim IS ?",
+            (doc_id, model, dim),
+        )
+        reusable: dict[str, list[float]] = {}
+        for row in rows:
+            text = row["text"]
+            if text not in wanted or text in reusable:
+                continue
+            try:
+                vector = json.loads(row["embedding"])
+            except (TypeError, json.JSONDecodeError):
+                continue
+            if dim and len(vector) != dim:
+                continue
+            reusable[text] = vector
+        return reusable
 
     def _assert_embedding_compatible(self) -> None:
         """维度不一致会导致余弦相似度静默错分，这里显式失败并要求重建。"""
@@ -199,6 +238,39 @@ class KnowledgeIndex:
             for row in rows
         ]
 
+    def versions(self, doc_id: str) -> list[dict]:
+        """列出某个文档的全部历史版本（含已下线的），用于回滚前确认。"""
+        rows = self.db.query(
+            "SELECT d.version, d.title, d.acl, d.active, d.updated_at, "
+            " (SELECT COUNT(*) FROM chunks c WHERE c.doc_id=d.doc_id AND c.version=d.version) AS chunks "
+            "FROM documents d WHERE d.doc_id=? ORDER BY d.updated_at DESC, d.version DESC",
+            (doc_id,),
+        )
+        return [
+            {
+                "version": row["version"], "title": row["title"],
+                "acl": json.loads(row["acl"] or "[]"), "active": bool(row["active"]),
+                "chunks": int(row["chunks"]), "updated_at": row["updated_at"],
+            }
+            for row in rows
+        ]
+
+    def activate(self, doc_id: str, version: str) -> bool:
+        """把指定历史版本切回线上；旧数据的 active 标志就是版本开关，不需要重建索引。"""
+        with self.db.transaction() as conn:
+            exists = conn.execute(
+                "SELECT 1 FROM documents WHERE doc_id=? AND version=?", (doc_id, version)
+            ).fetchone()
+            if not exists:
+                return False
+            conn.execute("UPDATE documents SET active=0 WHERE doc_id=?", (doc_id,))
+            conn.execute("UPDATE chunks SET active=0 WHERE doc_id=?", (doc_id,))
+            conn.execute("UPDATE documents SET active=1 WHERE doc_id=? AND version=?",
+                         (doc_id, version))
+            conn.execute("UPDATE chunks SET active=1 WHERE doc_id=? AND version=?",
+                         (doc_id, version))
+        return True
+
     # ---------- 读取 ----------
     def _active_chunks(self, acl_groups: set[str] | None) -> list[dict]:
         rows = self.db.query(
@@ -224,7 +296,7 @@ class KnowledgeIndex:
         top_k: int = 4,
         acl_groups: set[str] | None = None,
         rerank_pool: int = 20,
-        min_coverage: float = 0.34,
+        min_coverage: float = 0.2,
         min_vector: float = 0.18,
     ) -> list[Hit]:
         """混合检索：BM25 + 向量 + RRF 融合，并做相关性门控。

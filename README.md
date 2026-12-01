@@ -32,7 +32,7 @@ hermes serve --port 8000                           # HTTP + SSE：http://127.0.0
 python scripts/mcp_demo.py                         # 自建 MCP Server 被客户端桥接进注册表
 ```
 
-不需要任何 Key、不联网、不下载模型。适合：CI、面试官 clone 后第一次验证、改代码后回归。
+不需要任何 Key、不联网、不下载模型。适合：CI、首次 clone 验证、改代码后回归。
 
 ### B. 有 Key 模式（真实模型：智谱 glm-4-air + embedding-3）
 
@@ -119,14 +119,14 @@ pip install -e ".[ragas]"       # RAGAS 忠实度（未装则用离线引用支�
 
 ---
 
-## 3. 岗位能力 → 项目证据
+## 3. 能力覆盖 → 代码位置
 
 | 能力域 | 本项目实现 | 关键文件 |
 | --- | --- | --- |
 | **Agent Runtime / Harness** | ReAct 循环 + 步数/预算限制；优先级调度器；SSE 事件流；`CancelToken` 打断 in-flight LLM 与工具 | `runtime/runtime.py`、`runtime/scheduler.py`、`runtime/cancel.py` |
 | **上下文工程** | 分层预算；旧工具结果头尾保留；抽取式摘要；当前轮整段保护；超预算成组丢弃且不破坏 tool_calls 配对；页面信息按不可信内容隔离、企业规则作为约束注入 | `runtime/context.py`、`runtime/runtime.py` |
 | **工具 / Function Calling / MCP** | 声明式契约（args_model/version/scopes/timeout/retries/side_effect/requires_confirmation）；Pydantic 强校验；scope 鉴权；稳定错误码；MCP 双向（客户端桥接 + 自建 FastMCP Server） | `tools/base.py`、`tools/registry.py`、`tools/mcp_bridge.py`、`mcp_server/` |
-| **连接器（API / CLI）** | 用 JSON 声明把已有 HTTP 接口与 CLI 命令注册成工具，复用统一权限 / 超时 / 重试 / 截断 / 审计；定位、安全边界与面试口径见附录 A | `tools/connectors.py`、`config/connectors.example.json` |
+| **连接器（API / CLI）** | 用 JSON 声明把已有 HTTP 接口与 CLI 命令注册成工具，复用统一权限 / 超时 / 重试 / 截断 / 审计；定位与安全边界见附录 A | `tools/connectors.py`、`config/connectors.example.json` |
 | **沙箱与安全** | AST 白名单求值 + `python -I -S` 独立子进程 + 超时强杀；工具结果截断与审计；上传大小/类型白名单；检索结果与工具输出按不可信内容隔离（`<untrusted>` + 安全条款） | `tools/sandbox.py`、`tools/builtin.py`、`security/untrusted.py` |
 | **鉴权与多租户** | API Key → `Principal(tenant, user, scopes)`；`off/api_key` 两种模式；scope + 租户归属双重校验，越权统一 404；普通调用方不能自报 scope | `security/auth.py`、`api/app.py` |
 | **经验沉淀（闭环）** | 运行结束按规则提炼教训（工具不稳定 / 无引用作答 / 规划过长）→ `pending` → 人工 `hermes lessons --activate` → 注入最近 3 条 `[历史教训]` | `learning/lessons.py`、`cli.py` |
@@ -160,7 +160,7 @@ pip install -e ".[ragas]"       # RAGAS 忠实度（未装则用离线引用支�
 
 ---
 
-## 5. 关键设计取舍（面试重点）
+## 5. 关键设计取舍
 
 - **默认离线、语义可选**：`HashingEmbedder` 保证 clone 即跑；`[semantic]` 装上后 `auto` 自动切 bge。取舍是默认语义泛化弱，所以用 BM25 + 相关性门控兜底，宁可不答也不乱答。
 - **不引入 Chroma**：统一 SQLite 一套索引（BM25 + 向量 + RRF），一个事务、一份备份；替换 Milvus/Chroma 只换 `KnowledgeIndex` 实现。
@@ -175,7 +175,7 @@ pip install -e ".[ragas]"       # RAGAS 忠实度（未装则用离线引用支�
 - **多轮追问用规则补全，不让模型改写**：`knowledge/query.py` 只对"以指代词开头 / 短句以『呢』收尾"这类明显追问并入上一轮问题；LLM 改写会多一次调用、多一份不确定性，还会让检索评测不可回归。单轮问题原样透传，不增加任何行为变化。
 - **增量索引用文本精确匹配复用向量**：同一 `doc_id` 升版本时，文本完全相同的 chunk 直接复用历史向量，只对新 chunk 调 embedding；复用前校验 `embedding_model/dim`，换过后端一律重算，避免"维度一样但语义空间不同"的静默错分。
 
-### 5.1 安全模型（面试官最爱追问的部分）
+### 5.1 安全模型
 
 - **认证**：`HERMES_AUTH_MODE=off|api_key`。默认 `off`（单租户管理员，方便本地/CI），启动时打 warning；
   生产设 `api_key`，凭证格式 `key:tenant:user:scope1|scope2;...`（`HERMES_API_KEYS`）。
@@ -332,7 +332,7 @@ python scripts/recovery_drill.py          # 自动挑空闲端口，约 7s
 ```
 
 结论：checkpoint 能跨进程续跑；中断后的 resume 从断点继续，没有重复执行已完成的工具调用。
-这也是"基础设施故障时 Agent 任务怎么办"这类面试题的直接演示材料。
+这也是"基础设施故障时 Agent 任务怎么办"的直接演示材料。
 
 ---
 
@@ -410,9 +410,8 @@ docker build --build-arg INSTALL_EXTRAS="semantic" -t hermes-agent:semantic .
 
 以上为 0.2.9 镜像的实测结果（首次构建约 1 分钟，主要耗时在 pip 装依赖；改代码后利用缓存层重建约 4 s）。
 
-## 10. 面试材料
+## 10. 延伸阅读
 
-60+ 道问答、按 JD 七条职责逐条拆解、边界问题（OpenManus / 自进化 / 分布式 / 沙箱）的标准答法，见 `docs/INTERVIEW_QA.md`（本地保留，不纳入公开仓库）。
 架构图、时序与数据流见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。
 
 ---
@@ -425,5 +424,5 @@ docker build --build-arg INSTALL_EXTRAS="semantic" -t hermes-agent:semantic .
 - **安全边界**：HTTP 只允许 `https` + 显式 `allowed_hosts`，禁跟随重定向、限制响应大小；请求前解析域名并拒绝私网/回环/链路本地/保留地址（混合解析任一命中即拒绝），连接后再核对实际对端地址以抵御 DNS 重绑定。它是**进程内校验，不是网络层隔离**（不做端口白名单、不接管代理），生产仍需出口网关/VPC 兜底。
 - **CLI 不是任意命令执行**：命令由运营方写进配置，模型只能填 schema 声明的参数值，且不经 shell、只继承最小环境变量。
 - **代码与测试**：`hermes/tools/connectors.py`、`tests/test_connectors.py`、`config/connectors.example.json`。
-- **面试口径**：只有 JD 明确要求"API / CLI 接入"时才展开；否则一句话带过，把时间留给 Runtime / RAG / 记忆 / 评测主线。
+- **默认不展开**：只有明确需要 API / CLI 接入时才用；否则一句话带过，把重点留给 Runtime / RAG / 记忆 / 评测主线。
 
